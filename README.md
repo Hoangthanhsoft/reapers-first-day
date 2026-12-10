@@ -2,7 +2,7 @@
 
 A short pixel metroidvania playable right in your browser. No install, no account.
 
-**Play:** `https://<your-github-username>.github.io/reapers-first-day/`
+**Play:** `https://hoangthanhsoft.github.io/reapers-first-day/`
 
 ## Controls
 - **Move:** Arrow keys / `A` `D`
