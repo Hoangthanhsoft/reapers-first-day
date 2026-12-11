@@ -113,6 +113,7 @@ body.touch #touch.show { display: block; }
   #touch .tb.dash { right: 92px; bottom: 98px; width: 52px; height: 52px; }
   #touch .tb.dance { right: 22px; bottom: 106px; width: 52px; height: 52px; }
 }
+#tip { position: fixed; z-index: 6; left: 50%; transform: translateX(-50%); display: none; font: 800 15px var(--font); color: #f8d98a; background: rgba(23,17,12,.78); border: 1px solid #7a5632; border-radius: 999px; padding: 5px 14px; cursor: pointer; letter-spacing: .04em; }
 @media (prefers-reduced-motion: reduce) { .logo, .head.win, .head.dead, .cardicon { animation: none; } }
 </style>
 </head>
@@ -135,6 +136,7 @@ const PHYS = {
   run: 92, accelGround: 900, accelAir: 600, friction: 1100,
   jumpV: 345, jumpCutV: 110, doubleJumpV: 300,
   coyote: 0.1, buffer: 0.12, dropThrough: 0.22,
+  swingGrab: 10, swingTorque: 9, swingDamp: 0.992, swingLimit: 1.35, swingRegrab: 0.3, swingJumpV: 240,
 };
 
 const PLAYER = {
@@ -187,7 +189,7 @@ function parseRoom(id, def) {
   const tiles = new Uint8Array(tw * th);
   const room = {
     id, name: def.name, theme: def.theme, tw, th, w: tw * TILE, h: th * TILE, tiles,
-    exits: def.exits || {}, lanterns: [], signs: [], coffins: [], spawns: {},
+    exits: def.exits || {}, lanterns: [], signs: [], coffins: [], spawns: {}, ropeCells: [],
     enemyDefs: [], pickupDefs: [], bossDef: null,
   };
   let signN = 0, coffinN = 0;
@@ -212,11 +214,25 @@ function parseRoom(id, def) {
       else if (ch === 'c') room.enemyDefs.push({ kind: 'clerk', x, y });
       else if (ch === 'b') room.enemyDefs.push({ kind: 'bat', x, y });
       else if (ch === 'B') room.bossDef = { x, y };
+      else if (ch === '|') room.ropeCells.push({ tx, ty });
       else if (ch !== '.') throw new Error(`room ${id} unknown char '${ch}' at ${tx},${ty}`);
       tiles[ty * tw + tx] = t;
     }
   }
+  room.ropes = packRopes(room.ropeCells);
+  delete room.ropeCells;
   return room;
+}
+
+function packRopes(cells) {
+  cells.sort((a, b) => a.tx - b.tx || a.ty - b.ty);
+  const runs = [];
+  for (const c of cells) {
+    const last = runs[runs.length - 1];
+    if (last && last.tx === c.tx && last.ty1 + 1 === c.ty) last.ty1 = c.ty;
+    else runs.push({ tx: c.tx, ty0: c.ty, ty1: c.ty });
+  }
+  return runs.map((r) => ({ x: r.tx * TILE + TILE / 2, y: r.ty0 * TILE, len: (r.ty1 - r.ty0 + 1) * TILE }));
 }
 
 function tileAt(room, tx, ty) {
@@ -302,6 +318,7 @@ function overlapsSolid(room, b) {
 // ---- game\src\core\player.js
 
 
+
 function createPlayer(x, y, abilities) {
   return {
     x, y, w: PLAYER.w, h: PLAYER.h, vx: 0, vy: 0, face: 1, onGround: false,
@@ -310,7 +327,7 @@ function createPlayer(x, y, abilities) {
     slashT: 0, slashCd: 0, slashDir: 'side', slashId: 0,
     dashT: 0, dashCd: 0, airDashUsed: false,
     invulnT: 0, lockT: 0, danceT: 0, danceCd: 0,
-    coyoteT: 0, bufferT: 0, dropT: 0, airJumpUsed: false, jumpHeld: false,
+    coyoteT: 0, bufferT: 0, dropT: 0, airJumpUsed: false, jumpHeld: false, swing: null, swingCd: 0,
     abilities: { dash: !!abilities.dash, doubleJump: !!abilities.doubleJump },
   };
 }
@@ -331,7 +348,7 @@ function slashBox(p) {
 // Cập nhật Bác Hái một bước. emit(type, data) đẩy sự kiện.
 function updatePlayer(p, input, room, dt, emit) {
   const wasGround = p.onGround, fallV = p.vy;
-  for (const k of ['slashT', 'slashCd', 'dashCd', 'invulnT', 'lockT', 'danceT', 'danceCd', 'bufferT', 'dropT', 'coyoteT']) {
+  for (const k of ['slashT', 'slashCd', 'dashCd', 'invulnT', 'lockT', 'danceT', 'danceCd', 'bufferT', 'dropT', 'coyoteT', 'swingCd']) {
     if (p[k] > 0) p[k] = Math.max(0, p[k] - dt);
   }
   p.animT += dt;
@@ -346,6 +363,7 @@ function updatePlayer(p, input, room, dt, emit) {
   }
 
   // Lướt Hồn
+  if (p.dashT > 0 || (canAct && input.dashPressed && p.abilities.dash && p.dashCd <= 0 && !(p.airDashUsed && !p.onGround))) p.swing = null;
   if (p.dashT > 0) {
     p.dashT = Math.max(0, p.dashT - dt);
     p.vx = p.face * PLAYER.dashSpeed; p.vy = 0;
@@ -356,6 +374,21 @@ function updatePlayer(p, input, room, dt, emit) {
     if (!p.onGround) p.airDashUsed = true;
     p.invulnT = Math.max(p.invulnT, PLAYER.dashTime + 0.12);
     emit('dash', { x: p.x + p.w / 2, y: p.y + p.h / 2, face: p.face });
+  }
+
+  let letGo = false;
+  if (p.swing && p.dashT <= 0) {
+    if (!canAct || input.jumpPressed || input.down) {
+      const hop = canAct && input.jumpPressed;
+      releaseSwing(p, emit); p.bufferT = 0; letGo = true;
+      // nhảy khỏi dây: bật lên một chút, giữ đà ngang của cú đu
+      if (hop) { p.vy = Math.min(p.vy, -PHYS.swingJumpV); p.jumpHeld = true; emit('jump', { x: p.x + p.w / 2, y: p.y + p.h }); }
+    } else {
+      const px = p.x, py = p.y;
+      stepSwing(p, input, dt);
+      if (inSolid(p, room)) { p.x = px; p.y = py; p.vx = 0; p.vy = 0; releaseSwing(p, emit); letGo = true; }
+      else { p.onGround = false; p.anim = 'fall'; return; }
+    }
   }
 
   if (p.dashT <= 0) {
@@ -394,11 +427,56 @@ function updatePlayer(p, input, room, dt, emit) {
   }
 
   moveAndCollide(p, room);
-  if (p.onGround) { p.airJumpUsed = false; p.airDashUsed = false; }
+  if (!letGo && !p.swing && p.dashT <= 0 && !input.down) tryGrab(p, room, emit); // giữ xuống = không bám dây
+  if (p.onGround) { p.airJumpUsed = false; p.airDashUsed = false; if (p.swing) p.swing = null; }
   if (p.onGround && !wasGround) emit('land', { x: p.x + p.w / 2, y: p.y + p.h, hard: fallV > 220 });
 
   p.anim = p.danceT > 0 ? 'dance' : p.lockT > 0 ? 'hurt' : p.dashT > 0 ? 'dash' : p.slashT > 0 ? 'slash'
     : !p.onGround ? (p.vy < 0 ? 'jump' : 'fall') : Math.abs(p.vx) > 5 ? 'run' : 'idle';
+}
+
+function releaseSwing(p, emit) {
+  if (!p.swing) return;
+  p.swing = null; p.swingCd = PHYS.swingRegrab;
+  emit('swingOff', { x: p.x + p.w / 2, y: p.y });
+}
+
+function stepSwing(p, input, dt) {
+  const s = p.swing;
+  const torque = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+  s.angV += (-Math.sin(s.ang) * PHYS.gravity / s.len + torque * PHYS.swingTorque) * dt;
+  s.angV *= PHYS.swingDamp;
+  s.ang += s.angV * dt;
+  if (s.ang > PHYS.swingLimit) { s.ang = PHYS.swingLimit; if (s.angV > 0) s.angV = 0; }
+  if (s.ang < -PHYS.swingLimit) { s.ang = -PHYS.swingLimit; if (s.angV < 0) s.angV = 0; }
+  const cx = s.ax + Math.sin(s.ang) * s.len;
+  const cy = s.ay + Math.cos(s.ang) * s.len;
+  p.x = cx - p.w / 2; p.y = cy - p.h / 2;
+  p.vx = Math.cos(s.ang) * s.angV * s.len;
+  p.vy = -Math.sin(s.ang) * s.angV * s.len;
+  if (torque) p.face = torque;
+}
+
+function tryGrab(p, room, emit) {
+  if (p.onGround || p.swingCd > 0 || !room.ropes) return;
+  const cx = p.x + p.w / 2, cy = p.y + p.h / 2;
+  for (const r of room.ropes) {
+    if (cy < r.y + 8 || cy > r.y + r.len) continue;
+    if (Math.abs(cx - r.x) > PHYS.swingGrab) continue;
+    const dx = cx - r.x, dy = Math.max(8, cy - r.y);
+    const len = Math.max(12, Math.min(r.len, Math.hypot(dx, dy)));
+    p.swing = { ax: r.x, ay: r.y, len, ang: Math.atan2(dx, dy), angV: p.vx / len };
+    p.airJumpUsed = false; p.airDashUsed = false;
+    emit('swing', { x: r.x, y: r.y });
+    return;
+  }
+}
+
+function inSolid(p, room) {
+  const x0 = Math.floor(p.x / TILE), x1 = Math.floor((p.x + p.w - 0.01) / TILE);
+  const y0 = Math.floor(p.y / TILE), y1 = Math.floor((p.y + p.h - 0.01) / TILE);
+  for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) if (tileAt(room, tx, ty) === T_SOLID) return true;
+  return false;
 }
 
 function onOneWay(p, room) {
@@ -410,7 +488,7 @@ function onOneWay(p, room) {
 
 function hurtPlayer(p, fromX, emit) {
   if (p.invulnT > 0 || p.hp <= 0) return false;
-  p.hp -= 1; p.invulnT = PLAYER.hurtInvuln; p.lockT = PLAYER.hurtLock; p.danceT = 0; p.dashT = 0; p.slashT = 0;
+  p.hp -= 1; p.invulnT = PLAYER.hurtInvuln; p.lockT = PLAYER.hurtLock; p.danceT = 0; p.dashT = 0; p.slashT = 0; p.swing = null;
   const dir = p.x + p.w / 2 < fromX ? -1 : 1;
   p.vx = dir * PLAYER.hurtKnockX; p.vy = -PLAYER.hurtKnockY;
   emit('hurt', { x: p.x + p.w / 2, y: p.y + p.h / 2, hp: p.hp });
@@ -609,19 +687,19 @@ const ROOMS = {
     rows: [
       '############################################################',
       '############################################################',
-      '##........................................................##',
-      '##........................................................##',
-      '##........................................................##',
-      '##......L.....................L...................L.......##',
-      '##........................................................##',
-      '##........................................................##',
-      '##........................................................##',
-      '##...........................................S............##',
-      '##..................................w......######.........##',
-      '##.........................................######.........##',
-      '##........................................................##',
-      '##.................................o..o...................##',
-      '##...............................========.................##',
+      '##....................|...................................##',
+      '##....................|...................................##',
+      '##....................|...................................##',
+      '##......L.............|.......L...................L.......##',
+      '##....................|...................................##',
+      '##....................|...................................##',
+      '##....................|...................................##',
+      '##....................|......................S............##',
+      '##....................|.............w......######.........##',
+      '##....................|....................######.........##',
+      '##....................|...................................##',
+      '##....................|............o..o...................##',
+      '##....................|..........========.................##',
       '##...............o.o.................................w....##',
       '##.............======....oo.................................',
       '##......................####................................',
@@ -810,7 +888,7 @@ function createGame(opts = {}) {
 
   function enterRoom(id, pos) {
     const room = rooms[id];
-    st.room = room; st.projectiles = [];
+    st.room = room; st.projectiles = []; st.player.swing = null;
     st.enemies = room.enemyDefs.map(createEnemy);
     st.pickups = room.pickupDefs.filter((d) => {
       if (d.kind === 'page') return !st.pagesTaken.has(d.id);
@@ -2783,6 +2861,30 @@ function rndEvent(R, ev) {
 }
 
 // ---------- the Reaper ----------
+// Dây đu: buông thì treo thẳng; Bác Hái đang đu thì dây nối từ móc tới tay theo góc đu.
+function rndDrawRopes(R, st) {
+  const ropes = st.room.ropes;
+  if (!ropes || !ropes.length) return;
+  const g = R.g, camx = Math.round(R.cam.x), camy = Math.round(R.cam.y), sw = st.player.swing;
+  for (const r of ropes) {
+    const ax = Math.round(r.x - camx), ay = Math.round(r.y - camy);
+    g.fillStyle = '#f8d98a'; g.fillRect(ax - 3, ay, 7, 3);
+    if (sw && sw.ax === r.x && sw.ay === r.y) {
+      const bx = r.x + Math.sin(sw.ang) * sw.len - camx, by = r.y + Math.cos(sw.ang) * sw.len - camy;
+      const n = Math.max(1, Math.ceil(sw.len / 2));
+      for (let i = 0; i <= n; i++) {
+        const x = Math.round(ax + (bx - ax) * i / n), y = Math.round(ay + 3 + (by - ay - 3) * i / n);
+        g.fillStyle = '#3a2a1e'; g.fillRect(x - 2, y, 4, 2);
+        g.fillStyle = '#c49a62'; g.fillRect(x - 1, y, 2, 2);
+      }
+    } else {
+      const y1 = Math.round(r.y + r.len - camy);
+      g.fillStyle = '#3a2a1e'; g.fillRect(ax - 2, ay + 3, 5, y1 - ay - 3);
+      g.fillStyle = '#c49a62'; g.fillRect(ax - 1, ay + 3, 2, y1 - ay - 3);
+    }
+  }
+}
+
 function rndDrawPlayer(R, st) {
   const g = R.g, p = st.player, cam = R.cam, t = R.time;
   const cx = p.x + p.w / 2 - Math.round(cam.x), bottom = p.y + p.h - Math.round(cam.y), face = p.face;
@@ -3071,6 +3173,7 @@ function rndDraw(R, game, F, level, opts) {
   for (const it of st.pickups) rndDrawPickup(R, it);
   for (const e of st.enemies) rndDrawEnemy(R, e);
   if (st.boss) rndDrawBoss(R, st.boss);
+  rndDrawRopes(R, st);
   rndDrawPlayer(R, st);
   for (const pr of st.projectiles) rndDrawProjectile(R, pr);
   g.drawImage(cache.front, -camx, -camy);
@@ -3175,6 +3278,7 @@ const ENS = {
   'hud.page': '+1 page',
   'hud.saved': 'Saved. Fully healed',
   'hud.heal': '+1 HP',
+  'hud.tip': 'Tip $2',
 
   'touch.jump': 'JUMP',
   'touch.attack': 'SLASH',
@@ -3498,7 +3602,7 @@ function menuKey(M, code) {
 // Link ra ngoài cho màn kết: trang game (để khoe) và trang ủng hộ (donation của itch).
 // Sau khi tạo trang itch, điền URL trang game vào LINK_GAME_URL, ví dụ 'https://ten-tai-khoan.itch.io/reapers-first-day'.
 // Để trống thì game tự đoán từ trang itch đang nhúng nó (document.referrer); không đoán được thì ẩn nút ủng hộ.
-const LINK_GAME_URL = '';
+const LINK_GAME_URL = 'https://panpin-game.itch.io/reapers-first-day';
 
 const LINK_ITCH_RE = /^https:\/\/[a-z0-9-]+\.itch\.io\/[a-z0-9_-]+/i;
 
@@ -3511,10 +3615,10 @@ function linkGameUrl() {
   return '';
 }
 
-// itch mở hộp ủng hộ ở <trang game>/purchase
+// Nút "Support This Game" của itch mở <trang game>/donate. /purchase trả 404.
 function linkSupportUrl() {
   const g = linkGameUrl();
-  return g ? g + '/purchase' : '';
+  return g ? g + '/donate' : '';
 }
 
 function linkOpen(url) {
@@ -3692,7 +3796,7 @@ function sfxPlay(name) {
 // maps a core event to the sfx name that main.js plays for it (shared with the offline renderer)
 function sfxEventName(ev) {
   switch (ev.type) {
-    case 'jump': case 'doubleJump': case 'land': case 'slash': case 'hitEnemy': case 'enemyDie': case 'die': case 'dash': case 'dance':
+    case 'jump': case 'doubleJump': case 'land': case 'slash': case 'hitEnemy': case 'enemyDie': case 'die': case 'dash': case 'dance': case 'swing':
     case 'ability': case 'checkpoint': case 'bossStart': case 'bossHit': case 'bossSlam': case 'bossVolley': case 'bossPhase2': case 'bossDie': case 'win':
       return ev.type;
     case 'hurt': case 'spikes': return 'hurt';
@@ -3704,6 +3808,7 @@ function sfxEventName(ev) {
 function sfxVoice(name) {
   switch (name) {
     case 'jump': sfxTone(220, 520, 0.1, 'square', 0.1); break;
+    case 'swing': sfxTone(180, 90, 0.12, 'triangle', 0.12); sfxNoise(0.08, 'lowpass', 900, 200, 0.08); break;
     case 'doubleJump': sfxTone(330, 700, 0.1, 'triangle', 0.16); sfxTone(520, 1040, 0.12, 'triangle', 0.14, 0.06); sfxNoise(0.18, 'highpass', 1500, 4000, 0.05); break;
     case 'land': sfxNoise(0.07, 'lowpass', 500, 200, 0.14); sfxTone(130, 60, 0.07, 'sine', 0.2); break;
     case 'slash': sfxNoise(0.14, 'bandpass', 2400, 700, 0.18); sfxTone(380, 140, 0.1, 'sawtooth', 0.05); break;
@@ -4001,6 +4106,16 @@ function appMain() {
   };
   const M = menuCreate(menuRoot, cb);
 
+  const tip = document.createElement('button');
+  tip.id = 'tip'; tip.type = 'button'; tip.textContent = tr('hud.tip');
+  tip.tabIndex = -1; // không giữ focus, để Enter/Space sau đó không mở lại trang ủng hộ
+  tip.addEventListener('click', () => { tip.blur(); unlock(); linkOpen(linkSupportUrl()); });
+  document.body.appendChild(tip);
+  function tipSync() {
+    if (recMode || shot) return;
+    tip.style.display = M.kind === 'dead' || !linkSupportUrl() ? 'none' : 'block';
+  }
+
   function startPlay(sv) {
     menuHide(M); newGame(sv); scene = 'play'; input.clear(); deadData = null;
     sfxPlay('select');
@@ -4051,6 +4166,7 @@ function appMain() {
     const left = Math.round((W - cw) / 2);
     const top = portrait ? Math.max(52, Math.round(Hh * 0.1)) : Math.round((Hh - ch) / 2);
     for (const el of [stage, ui]) { el.style.left = left + 'px'; el.style.top = top + 'px'; el.style.width = cw + 'px'; el.style.height = ch + 'px'; }
+    tip.style.top = Math.max(8, Math.round(top - 26)) + 'px';
     canvas.style.width = cw + 'px'; canvas.style.height = ch + 'px';
     document.body.classList.toggle('portrait', portrait);
     ui.style.setProperty('--u', scale + 'px');
@@ -4067,6 +4183,7 @@ function appMain() {
     const st = game.state;
     switch (ev.type) {
       case 'jump': sfxPlay('jump'); break;
+      case 'swing': sfxPlay('swing'); break;
       case 'doubleJump': sfxPlay('doubleJump'); break;
       case 'land': sfxPlay('land'); break;
       case 'slash': sfxPlay('slash'); break;
@@ -4153,6 +4270,7 @@ function appMain() {
     }
     touchUpdate(T, game);
     touchShow(T, scene === 'play' || scene === 'pause' || (scene === 'card' && false));
+    tipSync();
   }
 
   let fpsN = 0, fpsT = 0, fpsStart = 0, fpsWorst = 0;
